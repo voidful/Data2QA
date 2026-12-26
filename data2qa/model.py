@@ -2,9 +2,8 @@ import math
 import torch
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
-from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, \
-    HubertModel, UniSpeechSatModel, Wav2Vec2Model, WavLMModel
-from transformers import ViTFeatureExtractor, ViTModel, Wav2Vec2FeatureExtractor
+from transformers import AutoModel, AutoModelForSeq2SeqLM, AutoTokenizer
+from transformers import ViTImageProcessor, ViTModel, Wav2Vec2FeatureExtractor
 
 
 def handle_decoder_input_none(decoder_config, batch=1, device='cpu'):
@@ -34,22 +33,22 @@ class Data2QA(nn.Module):
                                "layernorm_embedding", 'attention', 'encoder'], **kwargs):
         super(Data2QA, self).__init__()
 
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        if 'hubert' in speech_model_config:
-            self.speech_model = HubertModel
-        elif 'unispeech' in speech_model_config:
-            self.speech_model = UniSpeechSatModel
-        elif 'wavlm' in speech_model_config:
-            self.speech_model = WavLMModel
-        else:
-            self.speech_model = Wav2Vec2Model
+        self.device = torch.device(kwargs.pop("device", None) or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if not 0 <= share_layer_ratio < 1:
+            raise ValueError("share_layer_ratio must be in [0, 1)")
+        for scale in (down_scale_speech, down_scale_nlp, down_scale_cv):
+            if not isinstance(scale, int) or scale < 1 or scale & (scale - 1):
+                raise ValueError("Downsampling factors must be positive powers of two")
+        self.speech_model = AutoModel
         self.seq2seq_model = AutoModelForSeq2SeqLM.from_pretrained(nlp_model_config).to(self.device)
         self.nlp_encoder_model = self.seq2seq_model.base_model.encoder.to(self.device)
         self.decoder_model = self.seq2seq_model.base_model.decoder.to(self.device)
         self.speech_encoder_model = self.speech_model.from_pretrained(speech_model_config).to(self.device)
-        self.cv_encoder_model = ViTModel.from_pretrained(cv_model_config).to(self.device)
+        self.cv_encoder_model = (
+            ViTModel.from_pretrained(cv_model_config).to(self.device) if cv_model_config else None
+        )
         self.speech_feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(speech_model_config)
-        self.cv_feature_extractor = ViTFeatureExtractor.from_pretrained(cv_model_config)
+        self.cv_feature_extractor = ViTImageProcessor.from_pretrained(cv_model_config) if cv_model_config else None
         self.tokenizer = AutoTokenizer.from_pretrained(nlp_model_config)
         self.weighted_sum = weighted_sum
         num_nlp_encoder_layers = 0
@@ -57,26 +56,14 @@ class Data2QA(nn.Module):
             num_nlp_encoder_layers = len(self.seq2seq_model.base_model.encoder.layers)
         elif hasattr(self.seq2seq_model.base_model.encoder, 'block'):
             num_nlp_encoder_layers = len(self.seq2seq_model.base_model.encoder.block)
-        print("Before layer sharing num_speech_encoder_layers", len(self.speech_encoder_model.encoder.layers))
-        print("Before layer sharing num_cv_encoder_layers", len(self.cv_encoder_model.encoder.layer))
-        remove_layers_speech = int(
-            len(self.speech_encoder_model.encoder.layers) * share_layer_ratio) if share_layer_ratio != 0 else 0
-        self.speech_encoder_model.encoder.layers = self.speech_encoder_model.encoder.layers[
-                                                   :len(
-                                                       self.speech_encoder_model.encoder.layers) - remove_layers_speech]
-        remove_layers_cv = int(
-            len(self.cv_encoder_model.encoder.layer) * share_layer_ratio) if share_layer_ratio != 0 else 0
-        self.cv_encoder_model.encoder.layers = self.cv_encoder_model.encoder.layer[
-                                               :len(self.cv_encoder_model.encoder.layer) - remove_layers_cv]
-        self.num_speech_encoder_layers = len(self.speech_encoder_model.encoder.layers)
-        self.num_cv_encoder_layers = len(self.cv_encoder_model.encoder.layer)
-        print("After layer sharing ",
-              "num_speech_encoder_layers", self.num_speech_encoder_layers,
-              "num_cv_encoder_layers", self.num_cv_encoder_layers,
-              "num_nlp_encoder_layers", num_nlp_encoder_layers,
-              "share_layer_ratio", share_layer_ratio,
-              "remove_layers_cv", remove_layers_cv,
-              "remove_layers_speech", remove_layers_speech)
+        speech_layers = self.speech_encoder_model.encoder.layers
+        self.num_speech_encoder_layers = len(speech_layers) - int(len(speech_layers) * share_layer_ratio)
+        self.speech_encoder_model.encoder.layers = speech_layers[:self.num_speech_encoder_layers]
+        self.num_cv_encoder_layers = 0
+        if self.cv_encoder_model is not None:
+            layers = self.cv_encoder_model.encoder.layer
+            self.num_cv_encoder_layers = len(layers) - int(len(layers) * share_layer_ratio)
+            self.cv_encoder_model.encoder.layer = layers[:self.num_cv_encoder_layers]
 
         # length downscale - nlp
         self.downsize_nlp = down_scale_nlp
@@ -105,7 +92,7 @@ class Data2QA(nn.Module):
         # length downscale - cv
         self.downsize_cv = down_scale_cv
         self.downloop_cv = int(math.log(self.downsize_cv, 2))
-        if self.downsize_cv > 1:
+        if self.cv_encoder_model is not None and self.downsize_cv > 1:
             self.length_adapters_cv = nn.Sequential(
                 *[nn.Conv1d(in_channels=self.cv_encoder_model.config.hidden_size,
                             out_channels=self.cv_encoder_model.config.hidden_size,
@@ -119,30 +106,16 @@ class Data2QA(nn.Module):
                                                 self.decoder_model.config.hidden_size).to(self.device)
         self.enc_to_dec_proj_nlp = nn.Linear(self.nlp_encoder_model.config.hidden_size,
                                              self.decoder_model.config.hidden_size).to(self.device)
-        self.enc_to_dec_proj_cv = nn.Linear(self.cv_encoder_model.config.hidden_size,
-                                            self.decoder_model.config.hidden_size).to(self.device)
+        self.enc_to_dec_proj_cv = None
+        if self.cv_encoder_model is not None:
+            self.enc_to_dec_proj_cv = nn.Linear(
+                self.cv_encoder_model.config.hidden_size, self.decoder_model.config.hidden_size
+            ).to(self.device)
         self.custom_modules(**kwargs)
-        self.nlp_encoder_model.eval()
-        self.cv_encoder_model.eval()
-        self.speech_encoder_model.eval()
-
-        for xcoder in [self.speech_encoder_model.named_parameters,
-                       self.nlp_encoder_model.named_parameters,
-                       self.cv_encoder_model.named_parameters]:
-            for name, param in xcoder():
-                if param.requires_grad:
-                    param.requires_grad = False
-
-        # if fixed_parameters:
-        #     for xcoder in [self.speech_encoder_model.named_parameters,
-        #                    self.nlp_encoder_model.named_parameters,
-        #                    self.cv_encoder_model.named_parameters]:
-        #         for name, param in xcoder():
-        #             if param.requires_grad:
-        #                 if any([k in name for k in fixed_except]):
-        #                     param.requires_grad = True
-        #                 else:
-        #                     param.requires_grad = False
+        for encoder in (self.speech_encoder_model, self.nlp_encoder_model, self.cv_encoder_model):
+            if encoder is not None:
+                encoder.eval()
+                encoder.requires_grad_(False)
 
         list_no_grad = []
         list_grad = []
@@ -153,7 +126,7 @@ class Data2QA(nn.Module):
                 list_no_grad.append(name)
 
         self.speech_encoder_layer = len(self.speech_encoder_model.encoder.layers)
-        self.cv_encoder_layer = len(self.cv_encoder_model.encoder.layer)
+        self.cv_encoder_layer = self.num_cv_encoder_layers
         self.nlp_encoder_layer = num_nlp_encoder_layers
         self.list_grad = list_grad
         self.list_no_grad = list_no_grad
@@ -165,32 +138,57 @@ class Data2QA(nn.Module):
         output = self.seq2seq_model(inputs_embeds=inputs_embeds, attention_mask=attention_mask, labels=labels)
         return output
 
-    def forward(self, input_batch, labels=None, return_model_detail=False):
-        tensor_array = []
-        for batch in input_batch:
-            input_embeds = []
-            for i in batch:
-                tensor = torch.tensor(i['array']).to(self.device)
-                if i['type'] == 'audio':
-                    input_embeds.append(torch.squeeze(
-                        self.enc_to_dec_proj_speech(
-                            self.length_adapters_speech(
-                                tensor.transpose(1, 2)).transpose(1, 2))))
-                if i['type'] == 'image':
-                    input_embeds.append(torch.squeeze(
-                        self.enc_to_dec_proj_cv(
-                            self.length_adapters_cv(
-                                tensor.transpose(1, 2)).transpose(1, 2))))
-                if i['type'] == 'text':
-                    input_embeds.append(torch.squeeze(
-                        self.enc_to_dec_proj_nlp(
-                            self.length_adapters_nlp(
-                                tensor.transpose(1, 2)).transpose(1, 2))))
-            tensor_array.append(torch.cat(input_embeds).to(self.device).squeeze(0))
-        input_embeds = pad_sequence(tensor_array, batch_first=True, padding_value=-100).to(self.device)
-        return_dict = {}
-        outputs = self.cal_loss(inputs_embeds=input_embeds, labels=labels)
-        return_dict['logits'] = torch.argmax(outputs['logits'], -1)
-        if 'loss' in outputs:
-            return_dict['loss'] = outputs['loss']
-        return return_dict
+    def _project(self, part):
+        kind = part["type"]
+        if kind == "audio":
+            adapter, projection = self.length_adapters_speech, self.enc_to_dec_proj_speech
+        elif kind == "text":
+            adapter, projection = self.length_adapters_nlp, self.enc_to_dec_proj_nlp
+        elif kind == "image" and self.enc_to_dec_proj_cv is not None:
+            adapter, projection = self.length_adapters_cv, self.enc_to_dec_proj_cv
+        else:
+            raise ValueError(f"Unsupported or disabled input modality: {kind}")
+        values = torch.as_tensor(part["array"], device=projection.weight.device, dtype=projection.weight.dtype)
+        if values.ndim == 2:
+            values = values.unsqueeze(0)
+        if values.ndim != 3 or values.size(0) != 1 or not values.size(1):
+            raise ValueError(f"Expected one nonempty {kind} sequence per example")
+        values = values.transpose(1, 2)
+        # A one-word question can be shorter than the combined stride.
+        for layer in adapter:
+            if isinstance(layer, nn.Conv1d) and values.size(-1) < layer.kernel_size[0]:
+                values = nn.functional.pad(values, (0, layer.kernel_size[0] - values.size(-1)))
+            values = layer(values)
+        # Keep the sequence dimension even when only one frame remains.
+        return projection(values.transpose(1, 2)).squeeze(0)
+
+    def prepare_inputs(self, input_batch):
+        sequences = []
+        for example in input_batch:
+            if not example:
+                raise ValueError("Every example needs an input sequence")
+            sequences.append(torch.cat([self._project(part) for part in example], dim=0))
+        if not sequences:
+            raise ValueError("Empty input batch")
+        embeddings = pad_sequence(sequences, batch_first=True, padding_value=0.0)
+        lengths = embeddings.new_tensor([len(seq) for seq in sequences], dtype=torch.long)
+        mask = torch.arange(embeddings.size(1), device=embeddings.device) < lengths[:, None]
+        return embeddings, mask.long()
+
+    def forward(self, input_batch, labels=None, return_model_detail=False, generate_tokens=0):
+        embeddings, mask = self.prepare_inputs(input_batch)
+        outputs = self.cal_loss(inputs_embeds=embeddings, attention_mask=mask, labels=labels)
+        if return_model_detail:
+            return outputs
+        if generate_tokens:
+            # Evaluation must not use ground-truth answers as decoder prompts.
+            predictions = self.seq2seq_model.generate(
+                inputs_embeds=embeddings, attention_mask=mask, do_sample=False,
+                max_new_tokens=generate_tokens,
+            )
+        else:
+            predictions = torch.argmax(outputs["logits"], -1)
+        result = {"logits": predictions}
+        if "loss" in outputs:
+            result["loss"] = outputs["loss"]
+        return result
