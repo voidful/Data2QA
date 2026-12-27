@@ -27,11 +27,15 @@ class QuestionTests(unittest.TestCase):
         row = json.loads(self.path.read_text().splitlines()[0])
         row.update(id="example-7", audio="bad.wav")
         self.path.write_text("\n\n" + json.dumps(row))
-        with self.assertRaisesRegex(ValueError, r"Line 3: .*example-7.*bad.wav"):
+        with self.assertRaisesRegex(ValueError, r"Line 3: .*example-7.*bad.wav") as missing:
             load_manifest(self.path)
+        self.assertEqual(str(missing.exception).count("bad.wav"), 1)
+        self.assertNotIn(str(self.root), str(missing.exception))
         (self.root / "bad.wav").write_bytes(b"not an audio file")
-        with self.assertRaisesRegex(ValueError, r"Line 3: .*example-7.*bad.wav"):
+        with self.assertRaisesRegex(ValueError, r"Line 3: .*example-7.*bad.wav") as corrupt:
             check_manifest(self.path)
+        self.assertEqual(str(corrupt.exception).count("bad.wav"), 1)
+        self.assertNotIn(str(self.root), str(corrupt.exception))
 
     def test_malformed_json_has_physical_line_number(self):
         self.path.write_text("\n\n{")

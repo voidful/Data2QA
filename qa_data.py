@@ -36,10 +36,12 @@ def load_manifest(path):
                     for block in iter(lambda: source.read(1024 * 1024), b""):
                         digest.update(block)
             except (OSError, ValueError) as exc:
-                raise ValueError(f"Line {line_no}: {row['id']!r} cannot read {audio}: {exc}") from exc
+                reason = getattr(exc, "strerror", None) or str(exc)
+                raise ValueError(f"Line {line_no}: {row['id']!r} cannot read {row['audio']}: {reason}") from exc
             previous = recordings.setdefault(digest.digest(), split)
             if previous != split:
                 raise ValueError(f"Line {line_no}: same recording in train and validation")
+            row["_manifest_audio"] = row["audio"]
             row["audio"] = audio
             row["_line_no"] = line_no
             rows[split].append(row)
@@ -90,7 +92,11 @@ def read_example_audio(row, target_rate):
     except (OSError, ValueError, RuntimeError) as exc:
         line = f"Line {row['_line_no']}: " if "_line_no" in row else ""
         label = row.get("id", "example")
-        raise ValueError(f"{line}{label!r} cannot decode {row['audio']}: {exc}") from exc
+        source = row.get("_manifest_audio", row["audio"])
+        reason = getattr(exc, "error_string", None) or getattr(exc, "strerror", None)
+        if not reason:
+            reason = str(exc).removesuffix(f": {row['audio']}")
+        raise ValueError(f"{line}{label!r} cannot decode {source}: {reason}") from exc
 
 
 def encode_rows(model, rows):
