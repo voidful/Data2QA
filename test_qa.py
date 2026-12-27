@@ -7,7 +7,7 @@ import torch
 
 from data2qa import Data2QA
 from qa_data import demo_manifest, encode_rows, load_manifest, tiny_models
-from train import collate
+from train import check_manifest, collate
 
 
 class QuestionTests(unittest.TestCase):
@@ -22,6 +22,21 @@ class QuestionTests(unittest.TestCase):
         self.assertEqual([len(rows[key]) for key in ("train", "validation")], [2, 1])
         self.assertEqual(rows["train"][0]["answer"], "a low tone")
         self.assertTrue(rows["train"][0]["audio"].exists())
+
+    def test_audio_errors_identify_the_row(self):
+        row = json.loads(self.path.read_text().splitlines()[0])
+        row.update(id="example-7", audio="bad.wav")
+        self.path.write_text("\n\n" + json.dumps(row))
+        with self.assertRaisesRegex(ValueError, r"Line 3: .*example-7.*bad.wav"):
+            load_manifest(self.path)
+        (self.root / "bad.wav").write_bytes(b"not an audio file")
+        with self.assertRaisesRegex(ValueError, r"Line 3: .*example-7.*bad.wav"):
+            check_manifest(self.path)
+
+    def test_malformed_json_has_physical_line_number(self):
+        self.path.write_text("\n\n{")
+        with self.assertRaisesRegex(ValueError, "Line 3: invalid JSON at column 2"):
+            load_manifest(self.path)
 
     def test_leakage(self):
         rows = [json.loads(line) for line in self.path.read_text().splitlines()]

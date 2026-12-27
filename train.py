@@ -5,7 +5,7 @@ import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from qa_data import demo_manifest, encode, encode_rows, load_manifest, read_audio, tiny_models
+from qa_data import demo_manifest, encode, encode_rows, load_manifest, read_audio, read_example_audio, tiny_models
 
 
 def parse_args(args):
@@ -77,7 +77,7 @@ def check_manifest(path):
     for split, examples in rows.items():
         print(f"{split}: {len(examples)}")
         for i, row in enumerate(examples):
-            samples = read_audio(row["audio"], 16000)
+            samples = read_example_audio(row, 16000)
             if i == 0:
                 print(f"  {row['id']}: {len(samples)} mono samples at 16000 Hz + question -> answer")
     print("Checked audio and fields only. No models loaded.")

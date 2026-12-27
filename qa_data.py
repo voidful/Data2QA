@@ -14,7 +14,10 @@ def load_manifest(path):
         for line_no, line in enumerate(stream, 1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Line {line_no}: invalid JSON at column {exc.colno}: {exc.msg}") from exc
             if not isinstance(row, dict):
                 raise ValueError(f"Line {line_no}: expected an object")
             for field in ("id", "audio", "question", "answer", "split"):
@@ -28,13 +31,17 @@ def load_manifest(path):
                 raise ValueError(f"Line {line_no}: use train or validation for split")
             audio = path.parent / row["audio"]
             digest = hashlib.sha256()
-            with audio.open("rb") as source:
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(block)
+            try:
+                with audio.open("rb") as source:
+                    for block in iter(lambda: source.read(1024 * 1024), b""):
+                        digest.update(block)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Line {line_no}: {row['id']!r} cannot read {audio}: {exc}") from exc
             previous = recordings.setdefault(digest.digest(), split)
             if previous != split:
                 raise ValueError(f"Line {line_no}: same recording in train and validation")
             row["audio"] = audio
+            row["_line_no"] = line_no
             rows[split].append(row)
     if not seen_ids:
         raise ValueError("Manifest is empty")
@@ -76,9 +83,19 @@ def encode(model, samples, answer, question=None):
     return {"input_batch": parts, "length": len(samples), "labels": labels}
 
 
+def read_example_audio(row, target_rate):
+    """Attach manifest context to decoder errors in both checks and training."""
+    try:
+        return read_audio(row["audio"], target_rate)
+    except (OSError, ValueError, RuntimeError) as exc:
+        line = f"Line {row['_line_no']}: " if "_line_no" in row else ""
+        label = row.get("id", "example")
+        raise ValueError(f"{line}{label!r} cannot decode {row['audio']}: {exc}") from exc
+
+
 def encode_rows(model, rows):
     target = model.speech_feature_extractor.sampling_rate
-    return [encode(model, read_audio(row["audio"], target), row["answer"], row["question"])
+    return [encode(model, read_example_audio(row, target), row["answer"], row["question"])
             for row in rows]
 
 
