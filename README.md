@@ -4,6 +4,8 @@ Train an encoder-decoder to answer a text question about an audio clip.
 The speech and question encoders provide separate sequences. The answer
 supplies the target labels. A separate transcription baseline is also available.
 
+[Dependencies](requirements.txt) · [Training script](train.py)
+
 ## Try one step offline
 
 Use a fresh Python environment. Tested with Python 3.12, PyTorch 2.10 and
